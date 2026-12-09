@@ -66,6 +66,46 @@ class Form
 	public const SUCCESS_SUBMISSIONS_LOG =  '/app/mct-lead-form-logs/success_log';
 
 	/**
+	 * Option name prefix of a lead held while HQ was unavailable.
+	 * One wp_options row per held lead, named with its hold id.
+	 */
+	public const HELD_OPTION_PREFIX = 'mct_lead_form_held_';
+
+	/**
+	 * Option name prefix of the step 2 payload of a held lead.
+	 */
+	public const HELD_STEP2_OPTION_PREFIX = 'mct_lead_form_held_step2_';
+
+	/**
+	 * The WP-Cron hook and schedule that re-send the held leads.
+	 */
+	public const RESEND_HOOK = 'mct_lead_form_resend_held';
+	public const RESEND_SCHEDULE = 'mct_lead_form_five_minutes';
+
+	/**
+	 * Transient that stops two re-send runs from overlapping, and its expiry.
+	 * The expiry is refreshed before each record, and one record takes at
+	 * most two requests of 35 seconds.
+	 */
+	public const RESEND_LOCK = 'mct_lead_form_resend_lock';
+	public const RESEND_LOCK_SECONDS = 300;
+
+	/**
+	 * A WP-Cron run starts no new record after this many seconds.
+	 */
+	public const RESEND_RUN_SECONDS = 45;
+
+	/**
+	 * Give up on a held lead after 7 days.
+	 */
+	public const HELD_GIVE_UP_SECONDS = 604800;
+
+	/**
+	 * Keep a re-sent step 1 for 24 hours in case its step 2 still arrives.
+	 */
+	public const HELD_STEP2_WAIT_SECONDS = 86400;
+
+	/**
 	 * Array of shortcode attributes.
 	 *
 	 * @var array
@@ -128,6 +168,17 @@ class Form
 		// from a full-page cache (W3 Total Cache / WP Rocket / CloudFront).
 		add_action('wp_enqueue_scripts', array($this, 'enqueue_attribution_script'));
 
+		// Re-send the leads held while HQ was unavailable. The event is
+		// scheduled on init, not on activation, because a composer update
+		// does not run activation hooks.
+		add_filter('cron_schedules', array($this, 'add_resend_schedule'));
+		add_action('init', array($this, 'schedule_resend'));
+		add_action(self::RESEND_HOOK, array($this, 'resend_held_leads'), 10, 0);
+
+		if (defined('WP_CLI') && WP_CLI) {
+			\WP_CLI::add_command('mct-lead-form', new Cli($this));
+		}
+
 		if (defined('MCT_API_HOST')) {
 			$this->api_host = rtrim(MCT_API_HOST, '/') . '/';
 		}
@@ -172,6 +223,8 @@ class Form
 			$http_client = new GuzzleClient(
 				array(
 					'base_uri' => $this->api_host,
+					'connect_timeout' => 5,
+					'timeout' => 30,
 					'headers' => array(
 						'Accept'        => 'application/json',
 						'Content-Type'  => 'application/json',
@@ -187,11 +240,22 @@ class Form
 	/**
 	 * Send an API request.
 	 *
+	 * "HQ unavailable" means the lead can be held and sent again later: no
+	 * HTTP response at all (connection error, timeout), a 5xx, a 429, or a
+	 * body that is not JSON (a proxy or maintenance page answered, not the
+	 * HQ API). Any other answer, a 4xx included, is HQ's own answer.
+	 *
 	 * @param string $method   The HTTP method.
 	 * @param string $endpoint The API endpoint.
 	 * @param array  $params   The body parameters.
 	 *
-	 * @return WP_REST_Response|WP_Error
+	 * @return array {
+	 *     @type bool                      $unavailable Whether HQ was unavailable.
+	 *     @type int                       $status      The HTTP status, 0 without a response.
+	 *     @type mixed                     $data        The decoded JSON body.
+	 *     @type string                    $error       Short reason for the logs, empty on a 2xx.
+	 *     @type WP_REST_Response|WP_Error $response    The answer for the browser, as it was before leads could be held.
+	 * }
 	 */
 	protected function api_request($method, $endpoint, $params = array())
 	{
@@ -202,27 +266,59 @@ class Form
 
 			$this->log(print_r(array(RequestOptions::JSON => $params), 1), 'success');
 
-			$response = $this->get_http_client()
+			$http_response = $this->get_http_client()
 				->request(
 					$method,
 					ltrim($endpoint, '/'),
 					array(RequestOptions::JSON => $params)
-				)
-				->getBody()
+				);
+
+			$status   = $http_response->getStatusCode();
+			$response = $http_response->getBody()
 				->getContents();
-		} catch (RequestException $e) {
-			$response = $e->getResponse()
-				->getBody()
+		} catch (\Throwable $e) {
+			$http_response = $e instanceof RequestException ? $e->getResponse() : null;
+
+			if (null === $http_response) {
+				$this->log($e);
+
+				return array(
+					'unavailable' => true,
+					'status'      => 0,
+					'data'        => null,
+					'error'       => 'No response: ' . substr($e->getMessage(), 0, 200),
+					'response'    => new WP_Error($e->getMessage()),
+				);
+			}
+
+			$status   = $http_response->getStatusCode();
+			$response = $http_response->getBody()
 				->getContents();
 
 			$this->log($response);
-		} catch (\Throwable $e) {
-			$this->log($e);
-
-			return new WP_Error($e->getMessage());
 		}
 
-		return new WP_REST_Response(json_decode($response));
+		$data     = json_decode($response);
+		$not_json = null === $data && JSON_ERROR_NONE !== json_last_error();
+		$error    = '';
+
+		if ($not_json) {
+			$error = 'HTTP ' . $status . ', the body is not JSON';
+		} elseif ($status >= 300) {
+			$error = 'HTTP ' . $status;
+
+			if (isset($data->message) && is_string($data->message)) {
+				$error .= ': ' . substr($data->message, 0, 150);
+			}
+		}
+
+		return array(
+			'unavailable' => $not_json || $status >= 500 || 429 === $status,
+			'status'      => $status,
+			'data'        => $data,
+			'error'       => $error,
+			'response'    => new WP_REST_Response($data),
+		);
 	}
 
 	/**
@@ -702,7 +798,13 @@ class Form
 			$data['additional_data'] = sanitize_text_field(substr($raw['additional_data'], 0, 255));
 		}
 
-		return $this->api_request('POST', 'leads', $data);
+		$result = $this->api_request('POST', 'leads', $data);
+
+		if ($result['unavailable']) {
+			return $this->hold_step1($data, $result['error']);
+		}
+
+		return $result['response'];
 	}
 
 	/**
@@ -715,6 +817,7 @@ class Form
 	public function route_update_lead($request)
 	{
 		$id = (int) $request['id'];
+		$hold_id = ltrim((string) $request['id'], '0');
 
 		$raw = json_decode(file_get_contents('php://input'), true);
 
@@ -766,7 +869,560 @@ class Form
 			$data['other_notes'] = sanitize_textarea_field(substr($raw['other_notes'], 0, 2000));
 		}
 
-		return $this->api_request('PATCH', "leads/{$id}", $data);
+		// A hold id is never forwarded to HQ.
+		if (self::is_hold_id($hold_id)) {
+			return $this->update_held_lead($hold_id, $data);
+		}
+
+		$result = $this->api_request('PATCH', "leads/{$id}", $data);
+
+		if ($result['unavailable']) {
+			return $this->hold_step2($id, $data, $result['error']);
+		}
+
+		return $result['response'];
+	}
+
+	/**
+	 * Whether an id from the lead update route is a hold id.
+	 *
+	 * A hold id is 13 digits starting with 9. Real HQ lead ids are far below
+	 * that, and the number stays inside JavaScript's safe integer range.
+	 *
+	 * @param string $id The id, without leading zeros.
+	 * @return bool
+	 */
+	private static function is_hold_id($id)
+	{
+		return (bool) preg_match('/^9\d{12}$/', $id);
+	}
+
+	/**
+	 * Make a hold id that is not in use: 9 followed by 12 random digits.
+	 *
+	 * @return string
+	 */
+	private static function new_hold_id()
+	{
+		do {
+			$hold_id = '9'
+				. str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT)
+				. str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+		} while (false !== get_option(self::HELD_OPTION_PREFIX . $hold_id, false));
+
+		return $hold_id;
+	}
+
+	/**
+	 * Store a new held lead, before the browser is told it worked.
+	 *
+	 * The record is one wp_options row, written once here and after that
+	 * only by the re-send run. The step 2 payload has a row of its own
+	 * because the form request writes it: in one shared row, a step 2 that
+	 * arrives while a re-send run is busy with the same lead would be
+	 * overwritten, or would undo the run's "step 1 sent" mark.
+	 *
+	 * @param array|null $step1   The step 1 payload, null when HQ already has the lead.
+	 * @param int|null   $lead_id The HQ lead id, when HQ already has the lead.
+	 * @param array|null $step2   The step 2 payload, when there is one already.
+	 * @param string     $error   Why HQ was unavailable.
+	 *
+	 * @return string|false The hold id, false when the record could not be stored.
+	 */
+	protected function create_held_lead($step1, $lead_id, $step2, $error)
+	{
+		try {
+			$hold_id = self::new_hold_id();
+		} catch (\Throwable $e) {
+			return false;
+		}
+
+		$now    = time();
+		$record = array(
+			'hold_id'       => $hold_id,
+			'created'       => $now,
+			'step1'         => $step1,
+			'step1_sent'    => null === $step1,
+			'step1_sent_at' => null === $step1 ? $now : null,
+			'lead_id'       => $lead_id,
+			'attempts'      => 0,
+			'last_error'    => $error,
+			'failed'        => false,
+		);
+
+		// Step 2 first: a re-send run starts from the records, so it never
+		// meets this record without its step 2.
+		if (null !== $step2 && !$this->save_held_step2($hold_id, $step2)) {
+			return false;
+		}
+
+		if (!add_option(self::HELD_OPTION_PREFIX . $hold_id, $record, '', 'no')) {
+			delete_option(self::HELD_STEP2_OPTION_PREFIX . $hold_id);
+
+			return false;
+		}
+
+		return $hold_id;
+	}
+
+	/**
+	 * Store the step 2 payload of a held lead.
+	 *
+	 * @param string $hold_id The hold id.
+	 * @param array  $data    The step 2 payload.
+	 *
+	 * @return bool Whether it is stored.
+	 */
+	protected function save_held_step2($hold_id, $data)
+	{
+		$name  = self::HELD_STEP2_OPTION_PREFIX . $hold_id;
+		$value = array(
+			'payload' => $data,
+			'created' => time(),
+		);
+
+		if (false === get_option($name, false)) {
+			return (bool) add_option($name, $value, '', 'no');
+		}
+
+		// update_option() also returns false when the value has not changed.
+		return update_option($name, $value) || get_option($name, false) === $value;
+	}
+
+	/**
+	 * Hold step 1 because HQ is unavailable.
+	 *
+	 * The browser gets the same shape HQ answers with, so the form moves on
+	 * to step 2 with the hold id in place of the lead id.
+	 *
+	 * @param array  $data  The step 1 payload.
+	 * @param string $error Why HQ was unavailable.
+	 *
+	 * @return WP_REST_Response|WP_Error
+	 */
+	protected function hold_step1($data, $error)
+	{
+		$hold_id = $this->create_held_lead($data, null, null, $error);
+
+		if (false === $hold_id) {
+			return $this->hold_failed('step 1', $error);
+		}
+
+		$this->log(sprintf('Held lead %s: step 1 stored, HQ unavailable (%s).', $hold_id, $error), 'success');
+
+		return self::held_response($hold_id);
+	}
+
+	/**
+	 * Hold step 2 of a lead HQ already has, because HQ is unavailable.
+	 *
+	 * @param int    $lead_id The HQ lead id.
+	 * @param array  $data    The step 2 payload.
+	 * @param string $error   Why HQ was unavailable.
+	 *
+	 * @return WP_REST_Response|WP_Error
+	 */
+	protected function hold_step2($lead_id, $data, $error)
+	{
+		// No step 2 fields, so nothing to send later. The back button
+		// re-posts the step 1 form to this route, and re-sending that empty
+		// update after the real step 2 would blank the vehicle in HQ.
+		if (empty($data)) {
+			return self::held_response($lead_id);
+		}
+
+		$hold_id = $this->create_held_lead(null, $lead_id, $data, $error);
+
+		if (false === $hold_id) {
+			return $this->hold_failed('step 2 of HQ lead ' . $lead_id, $error);
+		}
+
+		$this->log(sprintf('Held lead %s: step 2 stored for HQ lead %d, HQ unavailable (%s).', $hold_id, $lead_id, $error), 'success');
+
+		return self::held_response($lead_id);
+	}
+
+	/**
+	 * Handle step 2 of a lead whose step 1 was held.
+	 *
+	 * @param string $hold_id The hold id the browser was given at step 1.
+	 * @param array  $data    The step 2 payload.
+	 *
+	 * @return WP_REST_Response|WP_Error
+	 */
+	protected function update_held_lead($hold_id, $data)
+	{
+		$record = get_option(self::HELD_OPTION_PREFIX . $hold_id, false);
+
+		if (!is_array($record)) {
+			$this->log(sprintf('Step 2 received for held lead %s, which is not stored.', $hold_id));
+
+			return new WP_Error('held_lead_not_found', 'The lead could not be found.', array('status' => 404));
+		}
+
+		// No step 2 fields (the back button re-posts the step 1 form to this
+		// route): nothing to keep, and the real step 2 is still to come.
+		if (empty($data)) {
+			return self::held_response($hold_id);
+		}
+
+		$waiting = false !== get_option(self::HELD_STEP2_OPTION_PREFIX . $hold_id, false);
+		$error   = 'step 1 not re-sent yet';
+
+		if (!empty($record['failed'])) {
+			$error = 'the held lead is marked as failed';
+		} elseif ($waiting) {
+			$error = 'an earlier step 2 is still waiting';
+		}
+
+		// Step 1 has been re-sent since, so HQ can take step 2 now. Not when
+		// an earlier step 2 still waits: the run sends that one in order.
+		if (!$waiting && empty($record['failed']) && !empty($record['step1_sent']) && !empty($record['lead_id'])) {
+			$result = $this->api_request('PATCH', 'leads/' . (int) $record['lead_id'], $data);
+
+			if (!$result['unavailable']) {
+				return $result['response'];
+			}
+
+			$error = $result['error'];
+		}
+
+		if (!$this->save_held_step2($hold_id, $data)) {
+			return $this->hold_failed('step 2 of held lead ' . $hold_id, $error);
+		}
+
+		$this->log(sprintf('Held lead %s: step 2 stored (%s).', $hold_id, $error), 'success');
+
+		return self::held_response($hold_id);
+	}
+
+	/**
+	 * The answer for a held submission, in the shape of HQ's own answer.
+	 *
+	 * @param string|int $id The id the browser goes on with.
+	 *
+	 * @return WP_REST_Response
+	 */
+	private static function held_response($id)
+	{
+		return new WP_REST_Response(
+			array(
+				'data' => array('id' => (int) $id),
+				'held' => true,
+			)
+		);
+	}
+
+	/**
+	 * The answer when HQ is unavailable and the submission could not be
+	 * stored either: an error, so the form does not move on.
+	 *
+	 * @param string $what  What could not be stored.
+	 * @param string $error Why HQ was unavailable.
+	 *
+	 * @return WP_Error
+	 */
+	protected function hold_failed($what, $error)
+	{
+		$this->log(sprintf('HQ unavailable (%s) and %s could not be stored. Nothing was held.', $error, $what));
+
+		return new WP_Error('hq_unavailable', 'The service is unavailable.', array('status' => 503));
+	}
+
+	/**
+	 * Add the 5 minute WP-Cron schedule.
+	 *
+	 * @param array $schedules The WP-Cron schedules.
+	 *
+	 * @return array
+	 */
+	public function add_resend_schedule($schedules)
+	{
+		$schedules[self::RESEND_SCHEDULE] = array(
+			'interval' => 300,
+			'display'  => __('Every 5 minutes (MCT Lead Form)', 'mct-lead-form'),
+		);
+
+		return $schedules;
+	}
+
+	/**
+	 * Schedule the re-send event if it is not scheduled.
+	 */
+	public function schedule_resend()
+	{
+		if (!wp_next_scheduled(self::RESEND_HOOK)) {
+			wp_schedule_event(time() + 300, self::RESEND_SCHEDULE, self::RESEND_HOOK);
+		}
+	}
+
+	/**
+	 * Get the held leads, oldest first.
+	 *
+	 * @return array[] The records. They hold personal data.
+	 */
+	public function get_held_leads()
+	{
+		global $wpdb;
+
+		$names = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s ORDER BY option_id ASC",
+				$wpdb->esc_like(self::HELD_OPTION_PREFIX) . '%'
+			)
+		);
+
+		$records = array();
+
+		foreach ($names as $name) {
+			if (!self::is_hold_id(substr($name, strlen(self::HELD_OPTION_PREFIX)))) {
+				continue;
+			}
+
+			$record = get_option($name, false);
+
+			if (is_array($record) && isset($record['hold_id'])) {
+				$records[] = $record;
+			}
+		}
+
+		return $records;
+	}
+
+	/**
+	 * Where a held lead is up to.
+	 *
+	 * @param array $record The held lead.
+	 *
+	 * @return string failed, step1_waiting, step2_waiting or step2_not_received.
+	 */
+	public function held_lead_state($record)
+	{
+		if (!empty($record['failed'])) {
+			return 'failed';
+		}
+
+		if (empty($record['step1_sent'])) {
+			return 'step1_waiting';
+		}
+
+		return false !== get_option(self::HELD_STEP2_OPTION_PREFIX . $record['hold_id'], false)
+			? 'step2_waiting'
+			: 'step2_not_received';
+	}
+
+	/**
+	 * Re-send the held leads to HQ, oldest first.
+	 *
+	 * Runs from WP-Cron every 5 minutes and from WP-CLI. The run stops at
+	 * the first lead HQ is still unavailable for, so HQ is not hammered.
+	 *
+	 * @param int  $time_limit   Start no new record after this many seconds, 0 for no limit.
+	 * @param bool $retry_failed Also retry the records marked as failed.
+	 *
+	 * @return array Counts for the run (step1_sent, step2_sent, failed, removed) and stopped, the reason the run ended early.
+	 */
+	public function resend_held_leads($time_limit = self::RESEND_RUN_SECONDS, $retry_failed = false)
+	{
+		$summary = array(
+			'step1_sent' => 0,
+			'step2_sent' => 0,
+			'failed'     => 0,
+			'removed'    => 0,
+			'stopped'    => '',
+		);
+
+		if (false !== get_transient(self::RESEND_LOCK)) {
+			$summary['stopped'] = 'another run is in progress';
+
+			return $summary;
+		}
+
+		set_transient(self::RESEND_LOCK, time(), self::RESEND_LOCK_SECONDS);
+
+		$started = time();
+
+		try {
+			foreach ($this->get_held_leads() as $record) {
+				if (!empty($record['failed'])) {
+					if (!$retry_failed) {
+						continue;
+					}
+
+					$record['failed']  = false;
+					$record['retried'] = time();
+				}
+
+				if ($time_limit > 0 && time() - $started >= $time_limit) {
+					$summary['stopped'] = 'time limit reached';
+					break;
+				}
+
+				set_transient(self::RESEND_LOCK, time(), self::RESEND_LOCK_SECONDS);
+
+				$summary['stopped'] = $this->resend_held_lead($record, $summary);
+
+				if ('' !== $summary['stopped']) {
+					break;
+				}
+			}
+		} finally {
+			delete_transient(self::RESEND_LOCK);
+		}
+
+		return $summary;
+	}
+
+	/**
+	 * Re-send one held lead: step 1 if HQ does not have it yet, then step 2
+	 * if there is one. Each part is marked the moment HQ accepts it, so it
+	 * is never sent twice.
+	 *
+	 * @param array $record  The held lead.
+	 * @param array $summary The counts for the run, updated in place.
+	 *
+	 * @return string Empty to go on with the next lead, or the reason to stop the run.
+	 */
+	protected function resend_held_lead($record, &$summary)
+	{
+		$hold_id    = $record['hold_id'];
+		$step2_name = self::HELD_STEP2_OPTION_PREFIX . $hold_id;
+		$held_since = isset($record['retried']) ? $record['retried'] : $record['created'];
+		$gave_up    = time() - $held_since > self::HELD_GIVE_UP_SECONDS;
+
+		if (empty($record['step1_sent'])) {
+			if ($gave_up) {
+				return $this->fail_held_lead($record, 'Step 1 not sent: gave up after 7 days', $summary);
+			}
+
+			$result = $this->api_request('POST', 'leads', $record['step1']);
+
+			$record['attempts']++;
+
+			if ($result['unavailable']) {
+				return $this->keep_held_lead($record, $result['error']);
+			}
+
+			$lead_id = isset($result['data']->data->id) ? (int) $result['data']->data->id : 0;
+
+			if ($result['status'] >= 300 || $lead_id < 1) {
+				return $this->fail_held_lead($record, 'Step 1 refused by HQ: ' . ($result['error'] ?: 'HTTP ' . $result['status'] . ' without a lead id'), $summary);
+			}
+
+			$record['lead_id']       = $lead_id;
+			$record['step1_sent']    = true;
+			$record['step1_sent_at'] = time();
+			$record['last_error']    = '';
+
+			$this->log(sprintf('Re-sent held lead %s: step 1 accepted, HQ lead %d.', $hold_id, $lead_id), 'success');
+
+			$summary['step1_sent']++;
+
+			if (!$this->save_held_lead($record)) {
+				$this->log(sprintf('Held lead %s: step 1 was accepted as HQ lead %d but the record could not be updated. Run stopped.', $hold_id, $lead_id));
+
+				return 'a held record could not be updated';
+			}
+		}
+
+		$step2 = get_option($step2_name, false);
+
+		if (!is_array($step2)) {
+			// The visitor has not sent step 2 (yet). Keep the record for a
+			// day so a late step 2 still finds the HQ lead id.
+			if (time() - $record['step1_sent_at'] > self::HELD_STEP2_WAIT_SECONDS) {
+				delete_option(self::HELD_OPTION_PREFIX . $hold_id);
+
+				$this->log(sprintf('Removed held lead %s: HQ lead %d, no step 2 arrived within 24 hours.', $hold_id, $record['lead_id']), 'success');
+
+				$summary['removed']++;
+			}
+
+			return '';
+		}
+
+		if ($gave_up) {
+			return $this->fail_held_lead($record, 'Step 2 not sent: gave up after 7 days', $summary);
+		}
+
+		$result = $this->api_request('PATCH', 'leads/' . (int) $record['lead_id'], $step2['payload']);
+
+		$record['attempts']++;
+
+		if ($result['unavailable']) {
+			return $this->keep_held_lead($record, $result['error']);
+		}
+
+		if ($result['status'] >= 300) {
+			return $this->fail_held_lead($record, 'Step 2 refused by HQ: ' . $result['error'], $summary);
+		}
+
+		delete_option($step2_name);
+		delete_option(self::HELD_OPTION_PREFIX . $hold_id);
+
+		$this->log(sprintf('Re-sent held lead %s: step 2 accepted for HQ lead %d, record removed.', $hold_id, $record['lead_id']), 'success');
+
+		$summary['step2_sent']++;
+
+		return '';
+	}
+
+	/**
+	 * Keep a held lead for the next run because HQ is still unavailable.
+	 *
+	 * @param array  $record The held lead.
+	 * @param string $error  Why HQ was unavailable.
+	 *
+	 * @return string The reason to stop the run.
+	 */
+	protected function keep_held_lead($record, $error)
+	{
+		$record['last_error'] = $error;
+
+		$this->save_held_lead($record);
+
+		$this->log(sprintf('Held lead %s: HQ still unavailable (%s), attempt %d. Run stopped.', $record['hold_id'], $error, $record['attempts']));
+
+		return 'HQ is still unavailable';
+	}
+
+	/**
+	 * Mark a held lead as failed. It is kept, and no run sends it again
+	 * unless it is asked to retry the failed records.
+	 *
+	 * @param array  $record  The held lead.
+	 * @param string $error   Why it failed.
+	 * @param array  $summary The counts for the run, updated in place.
+	 *
+	 * @return string Empty: the run goes on with the next lead.
+	 */
+	protected function fail_held_lead($record, $error, &$summary)
+	{
+		$record['failed']     = true;
+		$record['last_error'] = $error;
+
+		$this->save_held_lead($record);
+
+		$this->log(sprintf('Held lead %s marked as failed and kept: %s.', $record['hold_id'], $error));
+
+		$summary['failed']++;
+
+		return '';
+	}
+
+	/**
+	 * Save a held lead after a re-send attempt.
+	 *
+	 * @param array $record The held lead.
+	 *
+	 * @return bool Whether it is stored.
+	 */
+	protected function save_held_lead($record)
+	{
+		$name = self::HELD_OPTION_PREFIX . $record['hold_id'];
+
+		// update_option() also returns false when the value has not changed.
+		return update_option($name, $record) || get_option($name, false) === $record;
 	}
 
 	/**
@@ -1015,6 +1671,13 @@ class Form
 	{
 		$message = "\n" . date('[d-M-Y H:i:s T]') . " " . $message;
 		$log_file = ('error' === $type) ? getcwd() . static::FAILED_SUBMISSIONS_LOG : getcwd() . static::SUCCESS_SUBMISSIONS_LOG;
+
+		// WP-Cron and WP-CLI do not run from the web root, so the path above
+		// does not exist for the re-send run. Use the same folder through
+		// wp-content (web/app) then.
+		if (!is_dir(dirname($log_file)) && defined('WP_CONTENT_DIR')) {
+			$log_file = WP_CONTENT_DIR . '/mct-lead-form-logs/' . basename($log_file);
+		}
 
 		// log error
 		error_log($message, 3, $log_file);
